@@ -1,0 +1,80 @@
+#root {
+  min-height: 100svh;
+}
+
+body {
+  min-width: 320px;
+}
+
+::selection {
+  color: #052e25;
+  background: rgba(16, 185, 129, 0.24);
+}
+
+button,
+input,
+select,
+textarea {
+  -webkit-tap-highlight-color: transparent;
+}
+
+:disabled {
+  cursor: not-allowed;
+}
+
+input[type="number"],
+input[inputmode="decimal"] {
+  font-variant-numeric: tabular-nums;
+}
+
+#root section.rounded-2xl.border {
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease;
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  #root section.rounded-2xl.border:hover {
+    border-color: rgba(16, 185, 129, 0.3);
+    box-shadow: 0 12px 32px -24px rgba(15, 23, 42, 0.45);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+
+@media print {
+  body {
+    min-width: 0;
+    color: #111827 !important;
+    background: #fff !important;
+  }
+
+  #root {
+    min-height: 0;
+  }
+
+  .no-print,
+  button,
+  input,
+  select,
+  textarea {
+    display: none !important;
+  }
+
+  #root section.rounded-2xl.border {
+    break-inside: avoid;
+    border-color: #d1d5db !important;
+    box-shadow: none !important;
+    color: #111827 !important;
+    background: #fff !important;
+  }
+}
