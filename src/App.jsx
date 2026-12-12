@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 import AnalyticsAndReports from "./components/AnalyticsAndReports";
 import SettingsPanel from "./components/SettingsPanel";
+import FundManagement from "./components/FundManagement";
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
@@ -130,13 +131,29 @@ export default function App() {
   const [templates, setTemplates] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [balanceAdjustments, setBalanceAdjustments] = useState([]);
+  const [funds, setFunds] = useState([]);
+  const [fundBalanceColorLimit, setFundBalanceColorLimit] = useState(() => {
+    const raw = localStorage.getItem("pfa-fund-balance-color-limit");
+    const saved = raw === null ? 1000 : Number(raw);
+    return Number.isFinite(saved) && saved >= 0 ? saved : 1000;
+  });
+  const [hiddenFundIds, setHiddenFundIds] = useState([]);
+  const [pendingQuickTemplate, setPendingQuickTemplate] = useState(null);
+  const [quickTemplateFundId, setQuickTemplateFundId] = useState("");
+  const [showFundTypePrompt, setShowFundTypePrompt] = useState(false);
+  const [fundTypeForCreation, setFundTypeForCreation] = useState("cash");
+  const [expenseFundId, setExpenseFundId] = useState("");
+  const [expenseFundConfirmed, setExpenseFundConfirmed] = useState(false);
   const [dataLoading, setDataLoading] = useState(false);
   const [dataError, setDataError] = useState("");
 
   const [topUpAmount, setTopUpAmount] = useState("");
   const [addingFunds, setAddingFunds] = useState(false);
   const [topUpFeedback, setTopUpFeedback] = useState("");
-  const [previousStartingBalance, setPreviousStartingBalance] = useState(null);
+  const [previousTopUp, setPreviousTopUp] = useState(null);
+  const [showTopUpFundPrompt, setShowTopUpFundPrompt] = useState(false);
+  const [topUpFundId, setTopUpFundId] = useState("");
+  const [pendingTopUpAmount, setPendingTopUpAmount] = useState(0);
   const [undoingFunds, setUndoingFunds] = useState(false);
 
   const [filterAdjustmentType, setFilterAdjustmentType] = useState("ALL");
@@ -180,6 +197,40 @@ export default function App() {
 
   const userId = session?.user?.id ?? null;
 
+  useEffect(() => {
+    if (!userId) { setHiddenFundIds([]); return; }
+    try {
+      const saved = JSON.parse(localStorage.getItem(`pfa-hidden-funds-${userId}`) || "[]");
+      setHiddenFundIds(Array.isArray(saved) ? saved : []);
+    } catch { setHiddenFundIds([]); }
+  }, [userId]);
+
+  useEffect(() => {
+    localStorage.setItem("pfa-fund-balance-color-limit", String(fundBalanceColorLimit));
+  }, [fundBalanceColorLimit]);
+
+  async function handleToggleFundsVisibility(fundId, nextHidden, currentPassword) {
+    if (!session?.user?.email || !currentPassword) throw new Error("Enter your account password to continue.");
+    if (!funds.some((fund) => fund.id === fundId)) throw new Error("Selected fund could not be found.");
+    const { error } = await supabase.auth.signInWithPassword({ email: session.user.email, password: currentPassword });
+    if (error) throw new Error("Password verification failed. Please check your password.");
+    setHiddenFundIds((current) => {
+      const updated = nextHidden
+        ? Array.from(new Set([...current, fundId]))
+        : current.filter((id) => id !== fundId);
+      localStorage.setItem(`pfa-hidden-funds-${userId}`, JSON.stringify(updated));
+      return updated;
+    });
+    // A hidden fund must not remain selected as the source of a new expense.
+    if (nextHidden && expenseFundId === fundId) {
+      setExpenseFundId("");
+      setExpenseFundConfirmed(false);
+    }
+    if (nextHidden && quickTemplateFundId === fundId) {
+      setQuickTemplateFundId("");
+    }
+  }
+
   const refreshFinanceData = useCallback(async () => {
     if (!supabase || !userId) {
       setStartingBalance(0);
@@ -189,6 +240,9 @@ export default function App() {
       setTemplates([]);
       setExpenses([]);
       setBalanceAdjustments([]);
+      setFunds([]);
+      setExpenseFundId("");
+      setExpenseFundConfirmed(false);
       return;
     }
 
@@ -196,7 +250,7 @@ export default function App() {
     setDataError("");
 
     try {
-      const [cfgRes, statusRes, catRes, tplRes, expRes, adjRes] = await Promise.all([
+      const [cfgRes, statusRes, catRes, tplRes, expRes, adjRes, fundsRes] = await Promise.all([
         supabase
           .from("budget_configs")
           .select("starting_balance, low_balance_threshold")
@@ -210,13 +264,13 @@ export default function App() {
           .order("sort_order", { ascending: true }),
         supabase
           .from("recurring_templates")
-          .select("id, label, amount, category_id, payment_method, tags")
+          .select("id, label, amount, category_id, payment_method, tags, fund_id")
           .eq("user_id", userId)
           .order("created_at", { ascending: true }),
         supabase
           .from("expenses")
           .select(
-            "id, amount, expense_date, description, payment_method, tags, is_recurring, category_id, categories(name, color_hex)"
+            "id, amount, expense_date, description, payment_method, tags, is_recurring, category_id, fund_id, categories(name, color_hex)"
           )
           .eq("user_id", userId)
           .order("expense_date", { ascending: false })
@@ -228,6 +282,7 @@ export default function App() {
           .eq("user_id", userId)
           .order("created_at", { ascending: false })
           .limit(50),
+        supabase.from("fund_balances").select("fund_id, name, fund_type, opening_balance, current_balance, is_active, description").eq("user_id", userId),
       ]);
 
       if (cfgRes.error) throw cfgRes.error;
@@ -236,6 +291,7 @@ export default function App() {
       if (tplRes.error) throw tplRes.error;
       if (expRes.error) throw expRes.error;
       if (adjRes.error) throw adjRes.error;
+      if (fundsRes.error) throw fundsRes.error;
 
       const statusRow = Array.isArray(statusRes.data) ? statusRes.data[0] : statusRes.data;
       const loadedCategories = catRes.data ?? [];
@@ -251,6 +307,10 @@ export default function App() {
       setTemplates(tplRes.data ?? []);
       setExpenses(expRes.data ?? []);
       setBalanceAdjustments(adjRes.data ?? []);
+      const loadedFunds = (fundsRes.data ?? []).map((fund) => ({ ...fund, id: fund.fund_id }));
+      setFunds(loadedFunds);
+      const savedFundId = localStorage.getItem(`pfa-last-fund-${userId}`) || "";
+      setExpenseFundId((current) => current || (loadedFunds.some((f) => f.id === savedFundId && f.is_active) ? savedFundId : loadedFunds.find((f) => f.is_active)?.id || ""));
 
       if (loadedCategories.length > 0) {
         setCategoryId((prev) => prev || loadedCategories[0].id);
@@ -394,9 +454,15 @@ export default function App() {
     [expenses]
   );
 
+  const activeFunds = useMemo(() => funds.filter((fund) => fund.is_active), [funds]);
+  // Hidden funds remain in account balances/history, but cannot be selected for new expenses.
+  const visibleActiveFunds = useMemo(
+    () => activeFunds.filter((fund) => !hiddenFundIds.includes(fund.id)),
+    [activeFunds, hiddenFundIds]
+  );
   const availableBalance = useMemo(
-    () => Number(startingBalance || 0) - totalSpent,
-    [startingBalance, totalSpent]
+    () => activeFunds.reduce((sum, fund) => sum + (Number(fund.current_balance) || 0), 0),
+    [activeFunds]
   );
 
   const thresholdValue = Math.max(
@@ -523,7 +589,39 @@ export default function App() {
     if (!supabase || !userId) return;
 
     const addAmt = Number(rawValue);
-    if (!addAmt || addAmt <= 0) {
+    if (!Number.isFinite(addAmt) || addAmt <= 0) {
+      setDataError("Enter an amount greater than 0 to add funds.");
+      return;
+    }
+
+    const eligibleFunds = funds.filter((fund) => fund.is_active);
+    setDataError("");
+    setTopUpFeedback("");
+    setPendingTopUpAmount(addAmt);
+
+    if (eligibleFunds.length === 0) {
+      setShowTopUpFundPrompt(true);
+      setTopUpFundId("");
+      return;
+    }
+
+    const lastFundId = localStorage.getItem(`pfa-last-fund-${userId}`) || "";
+    const defaultFundId = eligibleFunds.some((fund) => fund.id === lastFundId)
+      ? lastFundId
+      : eligibleFunds[0].id;
+    setTopUpFundId(defaultFundId);
+    setShowTopUpFundPrompt(true);
+  }
+
+  async function confirmFundTopUp() {
+    if (!supabase || !userId) return;
+    const addAmt = Number(pendingTopUpAmount);
+    const targetFund = funds.find((fund) => fund.id === topUpFundId && fund.is_active);
+    if (!targetFund) {
+      setDataError("Choose an active fund to receive this top-up.");
+      return;
+    }
+    if (!Number.isFinite(addAmt) || addAmt <= 0) {
       setDataError("Enter an amount greater than 0 to add funds.");
       return;
     }
@@ -531,62 +629,72 @@ export default function App() {
     setAddingFunds(true);
     setDataError("");
     setTopUpFeedback("");
-
-    const prevBalance = Math.max(0, Number(startingBalance || 0));
-    const nextStartingBalance = prevBalance + addAmt;
-
     try {
-      const { error } = await supabase
-        .from("budget_configs")
-        .update({ starting_balance: nextStartingBalance })
-        .eq("user_id", userId);
-
-      if (error) throw error;
+      const previousTotal = activeFunds.reduce((sum, fund) => sum + (Number(fund.current_balance) || 0), 0);
+      const { error: fundError } = await supabase.from("fund_adjustments").insert({
+        user_id: userId,
+        fund_id: targetFund.id,
+        adjustment_type: "deposit",
+        amount_delta: addAmt,
+        adjustment_date: getTodayLocalISO(),
+        note: `Top-up to ${targetFund.name}`,
+      });
+      if (fundError) throw fundError;
 
       await recordBalanceAdjustment({
         adjustmentType: "top_up",
-        previousVal: prevBalance,
-        newVal: nextStartingBalance,
-        note: `Quick top-up +₹${addAmt.toFixed(2)}`,
+        previousVal: previousTotal,
+        newVal: previousTotal + addAmt,
+        note: `Top-up +₹${addAmt.toFixed(2)} to ${targetFund.name}`,
       });
 
-      setPreviousStartingBalance(prevBalance);
+      localStorage.setItem(`pfa-last-fund-${userId}`, targetFund.id);
+      setExpenseFundId(targetFund.id);
+      setPreviousTopUp({ fundId: targetFund.id, amount: addAmt, fundName: targetFund.name });
       setTopUpAmount("");
-      setTopUpFeedback(`Added ₹${addAmt.toFixed(2)} to starting balance.`);
+      setPendingTopUpAmount(0);
+      setShowTopUpFundPrompt(false);
+      setTopUpFeedback(`Added ₹${addAmt.toFixed(2)} to ${targetFund.name}.`);
       await refreshFinanceData();
     } catch (err) {
-      setDataError(err.message || "Failed to add funds.");
+      setDataError(err.message || "Failed to add funds to the selected fund.");
     } finally {
       setAddingFunds(false);
     }
   }
 
   async function handleUndoTopUp() {
-    if (!supabase || !userId || previousStartingBalance == null) return;
+    if (!supabase || !userId || !previousTopUp) return;
+    const targetFund = funds.find((fund) => fund.id === previousTopUp.fundId);
+    if (!targetFund) {
+      setDataError("The fund for this top-up could not be found. The top-up was not undone.");
+      return;
+    }
+    const currentFundBalance = Number(targetFund.current_balance) || 0;
+    if (currentFundBalance < previousTopUp.amount && !window.confirm("This fund no longer contains the full top-up amount. Undoing it will make the fund balance negative. Continue?")) return;
 
     setUndoingFunds(true);
     setDataError("");
-
-    const prevBalance = Math.max(0, Number(startingBalance || 0));
-    const revertedBalance = Math.max(0, Number(previousStartingBalance));
-
     try {
-      const { error } = await supabase
-        .from("budget_configs")
-        .update({ starting_balance: revertedBalance })
-        .eq("user_id", userId);
-
-      if (error) throw error;
+      const previousTotal = activeFunds.reduce((sum, fund) => sum + (Number(fund.current_balance) || 0), 0);
+      const { error: fundError } = await supabase.from("fund_adjustments").insert({
+        user_id: userId,
+        fund_id: previousTopUp.fundId,
+        adjustment_type: "withdrawal",
+        amount_delta: -previousTopUp.amount,
+        adjustment_date: getTodayLocalISO(),
+        note: `Undo top-up to ${previousTopUp.fundName}`,
+      });
+      if (fundError) throw fundError;
 
       await recordBalanceAdjustment({
         adjustmentType: "undo",
-        previousVal: prevBalance,
-        newVal: revertedBalance,
-        note: `Reverted starting balance to ₹${revertedBalance.toFixed(2)}`,
+        previousVal: previousTotal,
+        newVal: previousTotal - previousTopUp.amount,
+        note: `Undid ₹${previousTopUp.amount.toFixed(2)} top-up from ${previousTopUp.fundName}`,
       });
-
-      setPreviousStartingBalance(null);
-      setTopUpFeedback(`Reverted starting balance to ₹${revertedBalance.toFixed(2)}.`);
+      setPreviousTopUp(null);
+      setTopUpFeedback(`Undid the top-up from ${previousTopUp.fundName}.`);
       await refreshFinanceData();
     } catch (err) {
       setDataError(err.message || "Failed to undo top-up.");
@@ -638,7 +746,7 @@ export default function App() {
       });
     }
 
-    setPreviousStartingBalance(null);
+    setPreviousTopUp(null);
     await refreshFinanceData();
   }
 
@@ -939,7 +1047,7 @@ export default function App() {
       });
     }
 
-    setPreviousStartingBalance(null);
+    setPreviousTopUp(null);
     await refreshFinanceData();
     return (
       `Restored ${rowsToInsert.length} expenses (${skippedDuplicateExpenses} duplicates skipped), ` +
@@ -953,6 +1061,10 @@ export default function App() {
     if (!supabase || !userId) return;
 
     const numericAmount = Number(amount);
+    if (!expenseFundId || !expenseFundConfirmed || !visibleActiveFunds.some((fund) => fund.id === expenseFundId)) {
+      setDataError("Select a visible, active fund and confirm it before saving the expense.");
+      return;
+    }
     if (!numericAmount || numericAmount <= 0) {
       setDataError("Enter an expense amount greater than 0.");
       return;
@@ -973,6 +1085,7 @@ export default function App() {
         description: description.trim(),
         payment_method: paymentMethod,
         tags: parsedTags,
+        fund_id: expenseFundId,
       });
 
       if (error) throw error;
@@ -980,6 +1093,8 @@ export default function App() {
       setAmount("");
       setDescription("");
       setTagsInput("");
+      localStorage.setItem(`pfa-last-fund-${userId}`, expenseFundId);
+      setExpenseFundConfirmed(false);
       setFormFeedback("Expense saved.");
       await refreshFinanceData();
     } catch (err) {
@@ -997,6 +1112,7 @@ export default function App() {
       description: exp.description || "",
       expense_date: exp.expense_date || getTodayLocalISO(),
       payment_method: exp.payment_method || "UPI",
+      fund_id: exp.fund_id || "",
       tagsText: Array.isArray(exp.tags) ? exp.tags.join(", ") : "",
     });
   }
@@ -1009,6 +1125,10 @@ export default function App() {
   async function handleSaveInlineEdit(expenseId) {
     if (!supabase || !userId || !editDraft) return;
     const numericAmount = Number(editDraft.amount);
+    if (!editDraft.fund_id || !funds.some((fund) => fund.id === editDraft.fund_id && fund.is_active)) {
+      setDataError("Choose an active fund before saving this expense. Historical unassigned expenses must be assigned manually if edited.");
+      return;
+    }
     if (!numericAmount || numericAmount <= 0) {
       setDataError("Edited amount must be greater than 0.");
       return;
@@ -1030,6 +1150,7 @@ export default function App() {
           expense_date: editDraft.expense_date || getTodayLocalISO(),
           payment_method: editDraft.payment_method || "UPI",
           tags: parsedTags,
+          fund_id: editDraft.fund_id,
         })
         .eq("id", expenseId)
         .eq("user_id", userId);
@@ -1047,8 +1168,22 @@ export default function App() {
     }
   }
 
-  async function handleQuickTemplate(tpl) {
+  async function handleQuickTemplate(tpl, selectedFundId = "") {
     if (!supabase || !userId) return;
+    // Every 1-Tap Expense requires a fresh, explicit fund choice. Never reuse a preset
+    // fund or the previously selected expense fund.
+    const chosenFundId = selectedFundId;
+    if (!chosenFundId) {
+      setPendingQuickTemplate(tpl);
+      setQuickTemplateFundId("");
+      setDataError("");
+      return;
+    }
+    if (!visibleActiveFunds.some((fund) => fund.id === chosenFundId)) {
+      setDataError("That fund is hidden or inactive. Choose a visible, active fund.");
+      setQuickTemplateFundId("");
+      return;
+    }
     setSubmitting(true);
     setDataError("");
     try {
@@ -1060,9 +1195,14 @@ export default function App() {
         description: tpl.label,
         payment_method: tpl.payment_method || "UPI",
         tags: tpl.tags || [],
+        fund_id: chosenFundId,
         is_recurring: true,
       });
       if (error) throw error;
+      localStorage.setItem(`pfa-last-fund-${userId}`, chosenFundId);
+      setExpenseFundId(chosenFundId);
+      setExpenseFundConfirmed(true);
+      setPendingQuickTemplate(null);
       setFormFeedback(`Logged "${tpl.label}" (₹${tpl.amount}).`);
       await refreshFinanceData();
     } catch (err) {
@@ -1270,7 +1410,7 @@ export default function App() {
             <span className="hidden text-sm font-bold xl:block">PFA<span className="block text-[10px] font-medium opacity-50">Finance Analyzer</span></span>
           </div>
           <nav className="flex w-full flex-1 flex-col gap-2">
-            {[{id:"overview",icon:"⌂",label:"Overview"},{id:"analytics",icon:"⌁",label:"Analytics"},{id:"transactions",icon:"⇄",label:"Transactions"},{id:"balance",icon:"◷",label:"Balance History"},{id:"budgets",icon:"◎",label:"Budgets"},{id:"reports",icon:"⇩",label:"Reports"},{id:"settings",icon:"⚙",label:"Settings"}].map(item => (
+            {[{id:"overview",icon:"⌂",label:"Overview"},{id:"analytics",icon:"⌁",label:"Analytics"},{id:"transactions",icon:"⇄",label:"Transactions"},{id:"balance",icon:"◷",label:"Balance History"},{id:"budgets",icon:"◎",label:"Budgets"},{id:"reports",icon:"⇩",label:"Reports"},{id:"funds",icon:"₹",label:"Funds"},{id:"settings",icon:"⚙",label:"Settings"}].map(item => (
               <button key={item.id} type="button" title={item.label} onClick={() => setActivePage(item.id)} className={`flex items-center justify-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold transition xl:justify-start ${activePage===item.id ? "bg-emerald-600 text-white shadow-lg shadow-emerald-600/20" : "opacity-65 hover:bg-slate-500/10 hover:opacity-100"}`}>
                 <span className="w-6 text-center text-lg">{item.icon}</span><span className="hidden xl:inline">{item.label}</span>
               </button>
@@ -1322,9 +1462,97 @@ export default function App() {
         )}
 
         <div className="flex items-end justify-between gap-3">
-          <div><p className="text-[10px] font-bold uppercase tracking-[0.22em] text-emerald-600">Personal Finance</p><h2 className="mt-1 text-2xl font-bold tracking-tight">{{overview:"Overview",analytics:"Analytics",transactions:"Transactions",balance:"Balance History",budgets:"Budgets",reports:"Reports",settings:"Settings"}[activePage]}</h2><p className="mt-1 text-xs opacity-60">Manage and understand your money in one place</p></div>
+          <div><p className="text-[10px] font-bold uppercase tracking-[0.22em] text-emerald-600">Personal Finance</p><h2 className="mt-1 text-2xl font-bold tracking-tight">{{overview:"Overview",analytics:"Analytics",transactions:"Transactions",balance:"Balance History",budgets:"Budgets",reports:"Reports",funds:"Funds",settings:"Settings"}[activePage]}</h2><p className="mt-1 text-xs opacity-60">Manage and understand your money in one place</p></div>
           <span className="hidden rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-[11px] font-semibold text-emerald-600 sm:inline-flex">Live account data</span>
         </div>
+
+        {pendingQuickTemplate && (
+          <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="quick-template-fund-title">
+            <div className={`${cardClass} w-full max-w-md space-y-4`}>
+              <div>
+                <h3 id="quick-template-fund-title" className="text-lg font-bold">Choose a fund for {pendingQuickTemplate.label}</h3>
+                <p className="mt-1 text-xs opacity-65">₹{Number(pendingQuickTemplate.amount).toFixed(2)} will be recorded as an expense from the selected fund.</p>
+              </div>
+              {visibleActiveFunds.length ? <>
+                <label className="block text-xs font-medium">Pay from
+                  <select className={`${inputClass} mt-1`} value={quickTemplateFundId} onChange={(event) => setQuickTemplateFundId(event.target.value)}>
+                    <option value="">Select an active fund</option>
+                    {visibleActiveFunds.map((fund) => <option key={fund.id} value={fund.id}>{fund.name} · ₹{Number(fund.current_balance || 0).toFixed(2)}</option>)}
+                  </select>
+                </label>
+                <div className="flex justify-end gap-2">
+                  <button type="button" onClick={() => setPendingQuickTemplate(null)} className={ghostBtnClass}>Cancel</button>
+                  <button type="button" disabled={submitting || !quickTemplateFundId} onClick={() => handleQuickTemplate(pendingQuickTemplate, quickTemplateFundId)} className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">{submitting ? "Logging..." : "Log Expense"}</button>
+                </div>
+              </> : <>
+                <p className="text-xs opacity-70">There are no visible, active funds available for this expense. Show an existing fund in Settings → My Funds Visibility, or create a new fund.</p>
+                <div className="flex flex-wrap justify-end gap-2"><button type="button" onClick={() => setPendingQuickTemplate(null)} className={ghostBtnClass}>Cancel</button><button type="button" onClick={() => { setPendingQuickTemplate(null); setActivePage("settings"); }} className={ghostBtnClass}>Open Settings</button><button type="button" onClick={() => { setPendingQuickTemplate(null); setActivePage("funds"); }} className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">Create Fund</button></div>
+              </>}
+            </div>
+          </div>
+        )}
+
+        {showTopUpFundPrompt && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="topup-fund-dialog-title">
+            <div className={`${cardClass} w-full max-w-md space-y-4`}>
+              <div>
+                <h3 id="topup-fund-dialog-title" className="text-lg font-bold">Choose a fund for this top-up</h3>
+                <p className="mt-1 text-xs opacity-65">₹{Number(pendingTopUpAmount || 0).toFixed(2)} will be added to the selected fund and included in Balance History.</p>
+              </div>
+              {activeFunds.length > 0 ? (
+                <>
+                  <label className="block text-xs font-medium">Top up which fund?
+                    <select className={`${inputClass} mt-1`} value={topUpFundId} onChange={(event) => setTopUpFundId(event.target.value)} required>
+                      <option value="">Select an active fund</option>
+                      {activeFunds.map((fund) => <option key={fund.id} value={fund.id}>{fund.name} · ₹{Number(fund.current_balance || 0).toFixed(2)}</option>)}
+                    </select>
+                  </label>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={() => setShowTopUpFundPrompt(false)} className={ghostBtnClass}>Cancel</button>
+                    <button type="button" disabled={addingFunds || !topUpFundId} onClick={confirmFundTopUp} className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white disabled:opacity-50">{addingFunds ? "Adding..." : "Confirm Top-Up"}</button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="rounded-xl border border-amber-500/25 bg-amber-500/10 p-3 text-xs text-amber-600">You don't have an active fund yet. Create a fund before adding this top-up.</p>
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <button type="button" onClick={() => setShowTopUpFundPrompt(false)} className={ghostBtnClass}>Cancel</button>
+                    <button type="button" onClick={() => { setShowTopUpFundPrompt(false); setFundTypeForCreation("cash"); setActivePage("funds"); }} className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">Create Fund</button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showFundTypePrompt && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="fund-type-dialog-title">
+            <div className={`${cardClass} w-full max-w-md space-y-4`}>
+              <div>
+                <h3 id="fund-type-dialog-title" className="text-lg font-bold">Choose a fund type</h3>
+                <p className="mt-1 text-xs opacity-65">Select where you keep this money. You can enter the fund name and balance on the Funds page.</p>
+              </div>
+              <select
+                className={inputClass}
+                value={fundTypeForCreation}
+                onChange={(event) => setFundTypeForCreation(event.target.value)}
+              >
+                <option value="cash">Cash</option>
+                <option value="bank_account">Bank Account</option>
+                <option value="digital_wallet">Digital Wallet</option>
+                <option value="other">Other</option>
+              </select>
+              <div className="flex flex-wrap justify-end gap-2">
+                <button type="button" onClick={() => setShowFundTypePrompt(false)} className={ghostBtnClass}>Cancel</button>
+                <button type="button" onClick={() => { setShowFundTypePrompt(false); setActivePage("funds"); }} className="rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">Create Fund</button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {activePage === "funds" && (
+          <FundManagement supabase={supabase} userId={userId} funds={funds} darkMode={darkMode} initialFundType={fundTypeForCreation} onRefresh={refreshFinanceData} />
+        )}
 
         {activePage === "settings" && (
           <SettingsPanel
@@ -1335,7 +1563,12 @@ export default function App() {
             categories={categories}
             expenses={expenses}
             templates={templates}
+            funds={funds}
             darkMode={darkMode}
+            fundBalanceColorLimit={fundBalanceColorLimit}
+            hiddenFundIds={hiddenFundIds}
+            onFundBalanceColorLimitChange={setFundBalanceColorLimit}
+            onToggleFundsVisibility={handleToggleFundsVisibility}
             onSaveLimits={handleSaveLimits}
             onAddCategory={handleAddCategory}
             onUpdateCategory={handleUpdateCategory}
@@ -1349,6 +1582,29 @@ export default function App() {
 
         {activePage === "overview" && (
           <>
+          <section className={cardClass}>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <div><h3 className="font-bold">Fund Balances</h3><p className="text-xs opacity-60">Green: at or above your limit · Red: below your limit</p></div>
+              <button type="button" onClick={() => setShowFundTypePrompt(true)} className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white">+ Add Fund</button>
+            </div>
+            <div className="mb-3 rounded-xl bg-slate-500/5 p-3">
+              <p className="text-xs opacity-60">Total Visible Fund Balance</p>
+              <p className="mt-1 text-2xl font-bold tabular-nums">₹{activeFunds.filter((fund) => !hiddenFundIds.includes(fund.id)).reduce((sum, fund) => sum + (Number(fund.current_balance) || 0), 0).toFixed(2)}</p>
+            </div>
+            {activeFunds.length === 0 ? <p className="text-sm opacity-60">No active funds yet. Add your first fund to get started.</p> : activeFunds.every((fund) => hiddenFundIds.includes(fund.id)) ? <p className="text-sm opacity-60">All active fund cards are hidden. You can show individual funds from Settings → My Funds Visibility.</p> :
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3">
+                {activeFunds.filter((fund) => !hiddenFundIds.includes(fund.id)).map((fund) => {
+                  const balance = Number(fund.current_balance) || 0;
+                  const healthy = balance >= fundBalanceColorLimit;
+                  return <div key={fund.id} className="rounded-xl border border-slate-500/15 p-3">
+                    <p className="text-xs font-medium opacity-65">{fund.name}</p>
+                    <p className={`mt-1 text-lg font-bold tabular-nums ${healthy ? "text-emerald-500" : "text-rose-500"}`}>₹{balance.toFixed(2)}</p>
+                    <p className="mt-1 text-[10px] capitalize opacity-50">{String(fund.fund_type || "other").replaceAll("_", " ")}</p>
+                  </div>;
+                })}
+              </div>}
+            {funds.some((fund) => !fund.is_active) && <div className="mt-3 rounded-xl border border-amber-500/20 p-3"><p className="text-xs font-semibold text-amber-600">Inactive funds</p><div className="mt-2 space-y-1">{funds.filter((fund) => !fund.is_active).map((fund) => <p key={fund.id} className="flex justify-between gap-3 text-xs"><span>{fund.name}</span><span className="tabular-nums">₹{Number(fund.current_balance || 0).toFixed(2)}</span></p>)}</div></div>}
+          </section>
         {activeMetrics && budgetStatus && (
           <section className={cardClass}>
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
@@ -1415,7 +1671,7 @@ export default function App() {
                       type="number"
                       step="0.01"
                       min="0.01"
-                      placeholder="Top-up ₹"
+                      placeholder="Top-up amount ₹"
                       value={topUpAmount}
                       onChange={(e) => setTopUpAmount(e.target.value)}
                       className={`${inputClass} tabular-nums w-28 py-1.5 text-xs`}
@@ -1448,7 +1704,7 @@ export default function App() {
                       <span className="text-xs font-medium text-emerald-500">
                         {topUpFeedback}
                       </span>
-                      {previousStartingBalance != null && (
+                      {previousTopUp != null && (
                         <button
                           type="button"
                           disabled={undoingFunds || addingFunds}
@@ -1593,6 +1849,18 @@ export default function App() {
               </select>
             </div>
 
+            <div>
+              <label className="mb-1 block text-xs font-medium opacity-75">Fund (required)</label>
+              <select value={expenseFundId} onChange={(e) => { setExpenseFundId(e.target.value); setExpenseFundConfirmed(false); }} className={inputClass} required>
+                <option value="">Select fund</option>
+                {visibleActiveFunds.map((fund) => <option key={fund.id} value={fund.id}>{fund.name}</option>)}
+              </select>
+              <label className="mt-2 flex items-center gap-2 text-[11px] opacity-75">
+                <input type="checkbox" checked={expenseFundConfirmed} onChange={(e) => setExpenseFundConfirmed(e.target.checked)} disabled={!expenseFundId} />
+                Confirm this fund for this expense
+              </label>
+            </div>
+
             <div className="lg:col-span-2">
               <label className="mb-1 block text-xs font-medium opacity-75">Description</label>
               <input
@@ -1663,6 +1931,7 @@ export default function App() {
         <AnalyticsAndReports
           expenses={expenses}
           categories={categories}
+          funds={funds}
           balanceAdjustments={balanceAdjustments}
           startingBalance={startingBalance}
           lowBalanceThreshold={thresholdValue}
@@ -1956,6 +2225,10 @@ export default function App() {
                             </option>
                           ))}
                         </select>
+                        <select value={editDraft.fund_id} onChange={(e) => setEditDraft((d) => ({ ...d, fund_id: e.target.value }))} className={`${inputClass} py-1.5 text-xs`}>
+                          <option value="">Select fund (required)</option>
+                          {funds.filter((fund) => fund.is_active).map((fund) => <option key={fund.id} value={fund.id}>{fund.name}</option>)}
+                        </select>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2009,7 +2282,7 @@ export default function App() {
                       </div>
                       <p className="tabular-nums mt-0.5 pl-5 text-xs opacity-65">
                         {exp.expense_date} · {exp.categories?.name || "Uncategorized"} ·{" "}
-                        {exp.payment_method}
+                        {exp.payment_method} · {funds.find((fund) => fund.id === exp.fund_id)?.name || "Historical / unassigned"}
                         {exp.tags?.length > 0 && ` · #${exp.tags.join(" #")}`}
                       </p>
                     </div>
@@ -2057,8 +2330,8 @@ export default function App() {
 
       </div>
         </main>
-        <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-7 border-t border-slate-500/15 bg-white/95 px-2 py-2 backdrop-blur-xl dark:bg-[#101313]/95 md:hidden">
-          {[{id:"overview",icon:"⌂",label:"Home"},{id:"analytics",icon:"⌁",label:"Charts"},{id:"transactions",icon:"⇄",label:"Activity"},{id:"balance",icon:"◷",label:"Balance"},{id:"budgets",icon:"◎",label:"Budget"},{id:"reports",icon:"⇩",label:"Reports"},{id:"settings",icon:"⚙",label:"Settings"}].map(item=><button key={item.id} type="button" onClick={()=>setActivePage(item.id)} className={`flex flex-col items-center gap-1 rounded-xl py-1 text-[10px] font-semibold ${activePage===item.id?"text-emerald-600":"opacity-55"}`}><span className="text-lg leading-5">{item.icon}</span>{item.label}</button>)}
+        <nav className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-8 border-t border-slate-500/15 bg-white/95 px-2 py-2 backdrop-blur-xl dark:bg-[#101313]/95 md:hidden">
+          {[{id:"overview",icon:"⌂",label:"Home"},{id:"analytics",icon:"⌁",label:"Charts"},{id:"transactions",icon:"⇄",label:"Activity"},{id:"balance",icon:"◷",label:"Balance"},{id:"budgets",icon:"◎",label:"Budget"},{id:"reports",icon:"⇩",label:"Reports"},{id:"funds",icon:"₹",label:"Funds"},{id:"settings",icon:"⚙",label:"Settings"}].map(item=><button key={item.id} type="button" onClick={()=>setActivePage(item.id)} className={`flex flex-col items-center gap-1 rounded-xl py-1 text-[10px] font-semibold ${activePage===item.id?"text-emerald-600":"opacity-55"}`}><span className="text-lg leading-5">{item.icon}</span>{item.label}</button>)}
         </nav>
       </div>
     </div>

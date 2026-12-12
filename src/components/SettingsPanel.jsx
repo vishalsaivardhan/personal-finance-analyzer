@@ -8,7 +8,9 @@ const PRESET_COLORS = [
   "#ef4444",
   "#ec4899",
   "#8b5cf6",
-  "#14b8a6",
+  "#14b8a6", "#22c55e", "#84cc16", "#eab308", "#f97316", "#dc2626",
+  "#be185d", "#d946ef", "#a855f7", "#7c3aed", "#4f46e5", "#2563eb",
+  "#0284c7", "#0891b2", "#0f766e", "#65a30d", "#a16207", "#78716c",
 ];
 
 function getTodayLocalISO() {
@@ -60,7 +62,12 @@ export default function SettingsPanel({
   categories = [],
   expenses = [],
   templates = [],
+  funds = [],
   darkMode = false,
+  fundBalanceColorLimit = 1000,
+  hiddenFundIds = [],
+  onFundBalanceColorLimitChange,
+  onToggleFundsVisibility,
   onSaveLimits,
   onAddCategory,
   onUpdateCategory,
@@ -72,6 +79,14 @@ export default function SettingsPanel({
 }) {
   const [startingBalanceInput, setStartingBalanceInput] = useState("0");
   const [thresholdInput, setThresholdInput] = useState("500");
+  const [fundColorLimitInput, setFundColorLimitInput] = useState(String(fundBalanceColorLimit ?? 1000));
+  const [fundVisibilityPassword, setFundVisibilityPassword] = useState("");
+  const [fundVisibilityPromptOpen, setFundVisibilityPromptOpen] = useState(false);
+  const [fundVisibilityTarget, setFundVisibilityTarget] = useState(null);
+  const [fundVisibilityNextHidden, setFundVisibilityNextHidden] = useState(false);
+  const [fundVisibilityBusy, setFundVisibilityBusy] = useState(false);
+  const [fundVisibilityMsg, setFundVisibilityMsg] = useState("");
+  const [fundVisibilityErr, setFundVisibilityErr] = useState("");
   const [dailyLimit, setDailyLimit] = useState("300");
   const [weeklyLimit, setWeeklyLimit] = useState("2000");
   const [monthlyLimit, setMonthlyLimit] = useState("8000");
@@ -96,6 +111,7 @@ export default function SettingsPanel({
   const [tplLabel, setTplLabel] = useState("");
   const [tplAmount, setTplAmount] = useState("");
   const [tplCategoryId, setTplCategoryId] = useState("");
+  const [tplFundId, setTplFundId] = useState("");
   const [tplPaymentMethod, setTplPaymentMethod] = useState("UPI");
   const [tplTags, setTplTags] = useState("");
   const [addingTpl, setAddingTpl] = useState(false);
@@ -118,6 +134,10 @@ export default function SettingsPanel({
   }, [lowBalanceThreshold]);
 
   useEffect(() => {
+    setFundColorLimitInput(String(fundBalanceColorLimit ?? 1000));
+  }, [fundBalanceColorLimit]);
+
+  useEffect(() => {
     if (!budgetStatus) return;
     setDailyLimit(String(budgetStatus.daily_limit ?? 300));
     setWeeklyLimit(String(budgetStatus.weekly_limit ?? 2000));
@@ -130,6 +150,35 @@ export default function SettingsPanel({
       setTplCategoryId((prev) => prev || categories[0].id);
     }
   }, [categories]);
+
+  useEffect(() => {
+    const firstActive = funds.find((fund) => fund.is_active);
+    if (firstActive) setTplFundId((prev) => prev || firstActive.id);
+  }, [funds]);
+
+  async function handleFundColorLimitSave(e) {
+    e.preventDefault();
+    const value = Number(fundColorLimitInput);
+    if (!Number.isFinite(value) || value < 0) { setFundVisibilityErr("Fund color limit must be 0 or greater."); return; }
+    onFundBalanceColorLimitChange?.(value);
+    setFundVisibilityErr("");
+    setFundVisibilityMsg("Fund balance color limit saved.");
+  }
+
+  async function handleFundVisibilitySubmit(e) {
+    e.preventDefault();
+    setFundVisibilityBusy(true); setFundVisibilityErr(""); setFundVisibilityMsg("");
+    try {
+      if (!fundVisibilityTarget?.id) throw new Error("Select a fund first.");
+      await onToggleFundsVisibility?.(fundVisibilityTarget.id, fundVisibilityNextHidden, fundVisibilityPassword);
+      setFundVisibilityPassword("");
+      setFundVisibilityPromptOpen(false);
+      setFundVisibilityMsg(`${fundVisibilityTarget.name} is now ${fundVisibilityNextHidden ? "hidden" : "visible"}.`);
+      setFundVisibilityTarget(null);
+    } catch (err) {
+      setFundVisibilityErr(err?.message || "Could not update fund visibility.");
+    } finally { setFundVisibilityBusy(false); }
+  }
 
   async function handleLimitsSubmit(e) {
     e.preventDefault();
@@ -287,6 +336,7 @@ export default function SettingsPanel({
         label: cleanLabel,
         amount: amt,
         category_id: tplCategoryId || null,
+        fund_id: tplFundId || null,
         payment_method: tplPaymentMethod,
         tags: parsedTags,
       });
@@ -435,6 +485,75 @@ export default function SettingsPanel({
 
   return (
     <div className="space-y-6">
+      <section className={cardClass}>
+        <h2 className="text-base font-bold">Fund Balance Color Indicator</h2>
+        <p className="mt-1 text-xs opacity-70">Choose the minimum balance used for fund card colors. This is only a visual indicator and does not block spending.</p>
+        <form onSubmit={handleFundColorLimitSave} className="mt-3 flex flex-wrap items-end gap-3">
+          <label className="min-w-[220px] flex-1 text-xs">Minimum balance limit (₹)
+            <input type="number" min="0" step="0.01" value={fundColorLimitInput} onChange={(e) => setFundColorLimitInput(e.target.value)} className={`${inputClass} mt-1`} />
+          </label>
+          <button type="submit" className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white">Save color limit</button>
+        </form>
+        <p className="mt-2 text-xs"><span className="font-semibold text-emerald-500">Green:</span> at or above limit · <span className="font-semibold text-rose-500">Red:</span> below limit</p>
+      </section>
+
+      <section className={cardClass}>
+        <div>
+          <h2 className="text-base font-bold">My Funds Visibility</h2>
+          <p className="mt-1 text-xs opacity-70">Choose visibility separately for each fund. Select Show or Hide; your password is requested before the change is applied.</p>
+        </div>
+        {funds.length === 0 ? <p className="mt-3 text-xs opacity-60">Create a fund to manage its visibility.</p> : (
+          <div className="mt-4 space-y-3">
+            {funds.map((fund) => {
+              const isHidden = hiddenFundIds.includes(fund.id);
+              return (
+                <div key={fund.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-500/15 p-3">
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold">{fund.name}</p>
+                    <p className="text-[11px] capitalize opacity-60">{String(fund.fund_type || "other").replaceAll("_", " ")}{!fund.is_active ? " · Inactive" : ""}</p>
+                  </div>
+                  <fieldset className="flex items-center gap-4 text-xs">
+                    <legend className="sr-only">Visibility for {fund.name}</legend>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input type="radio" name={`fund-visibility-${fund.id}`} checked={!isHidden} onChange={() => { setFundVisibilityTarget(fund); setFundVisibilityNextHidden(false); setFundVisibilityPassword(""); setFundVisibilityErr(""); setFundVisibilityPromptOpen(true); }} />
+                      Show
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input type="radio" name={`fund-visibility-${fund.id}`} checked={isHidden} onChange={() => { setFundVisibilityTarget(fund); setFundVisibilityNextHidden(true); setFundVisibilityPassword(""); setFundVisibilityErr(""); setFundVisibilityPromptOpen(true); }} />
+                      Hide
+                    </label>
+                  </fieldset>
+                  <span className={`text-[10px] font-semibold ${isHidden ? "text-amber-500" : "text-emerald-500"}`}>{isHidden ? "Hidden" : "Visible"}</span>
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {fundVisibilityMsg && <p className="mt-3 text-xs text-emerald-500">{fundVisibilityMsg}</p>}
+        {fundVisibilityErr && <p role="alert" className="mt-2 text-xs text-rose-500">{fundVisibilityErr}</p>}
+      </section>
+
+      {fundVisibilityPromptOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="fund-visibility-dialog-title">
+          <div className={`${cardClass} w-full max-w-md`}>
+            <h3 id="fund-visibility-dialog-title" className="text-base font-bold">Verify your password</h3>
+            <p className="mt-1 text-xs opacity-70">Enter your account password to {fundVisibilityNextHidden ? "hide" : "show"} <strong>{fundVisibilityTarget?.name || "this fund"}</strong>.</p>
+            <form onSubmit={handleFundVisibilitySubmit} className="mt-4 space-y-3">
+              <label className="block text-xs font-medium">Account password
+                <input type="password" autoComplete="current-password" required autoFocus value={fundVisibilityPassword} onChange={(e) => setFundVisibilityPassword(e.target.value)} className={`${inputClass} mt-1`} placeholder="Enter your password" />
+              </label>
+              {fundVisibilityErr && <p role="alert" className="text-xs text-rose-500">{fundVisibilityErr}</p>}
+              <div className="flex justify-end gap-2">
+                <button type="button" disabled={fundVisibilityBusy} onClick={() => { setFundVisibilityPromptOpen(false); setFundVisibilityPassword(""); setFundVisibilityErr(""); setFundVisibilityTarget(null); }} className="rounded-lg border border-slate-500/25 px-4 py-2 text-xs font-semibold">Cancel</button>
+                <button type="submit" disabled={fundVisibilityBusy || !fundVisibilityPassword} className={`rounded-lg px-4 py-2 text-xs font-semibold text-white ${fundVisibilityNextHidden ? "bg-rose-600" : "bg-emerald-600"}`}>
+                  {fundVisibilityBusy ? "Verifying..." : fundVisibilityNextHidden ? "Hide this fund" : "Show this fund"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* Balance, Warning Threshold & Spending Limits */}
       <section className={cardClass}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -588,6 +707,7 @@ export default function SettingsPanel({
                 aria-label={`Select color ${hex}`}
               />
             ))}
+            <label className="ml-1 inline-flex items-center gap-2 text-xs opacity-80">Custom <input type="color" value={catColor} onChange={(e) => setCatColor(e.target.value)} className="h-7 w-9 cursor-pointer rounded border-0 bg-transparent p-0" /></label>
           </div>
         </form>
 
@@ -655,6 +775,7 @@ export default function SettingsPanel({
                         aria-label={`Edit color ${hex}`}
                       />
                     ))}
+                    <label className="ml-1 inline-flex items-center gap-2">Custom <input type="color" value={catEditDraft.color_hex || "#10b981"} onChange={(e) => setCatEditDraft((d) => ({ ...d, color_hex: e.target.value }))} className="h-6 w-8 cursor-pointer rounded border-0 bg-transparent p-0" /></label>
                   </div>
                 </div>
               );
@@ -738,6 +859,17 @@ export default function SettingsPanel({
           </select>
 
           <select
+            value={tplFundId}
+            onChange={(e) => setTplFundId(e.target.value)}
+            className={inputClass}
+          >
+            <option value="">Choose fund when logging</option>
+            {funds.filter((fund) => fund.is_active).map((fund) => (
+              <option key={fund.id} value={fund.id}>{fund.name}</option>
+            ))}
+          </select>
+
+          <select
             value={tplPaymentMethod}
             onChange={(e) => setTplPaymentMethod(e.target.value)}
             className={inputClass}
@@ -782,7 +914,7 @@ export default function SettingsPanel({
                       ₹{Number(tpl.amount).toFixed(2)}
                     </span>
                     <span className="ml-2 opacity-70">
-                      · {matchedCat?.name || "Uncategorized"} · {tpl.payment_method || "UPI"}
+                      · {matchedCat?.name || "Uncategorized"} · {funds.find((fund) => fund.id === tpl.fund_id)?.name || "Choose fund on log"} · {tpl.payment_method || "UPI"}
                       {Array.isArray(tpl.tags) && tpl.tags.length > 0
                         ? ` · #${tpl.tags.join(" #")}`
                         : ""}

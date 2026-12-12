@@ -16,11 +16,12 @@ const localISO = (date) => {
 const monthLabel = (key) => new Date(`${key}-01T00:00:00`).toLocaleDateString("en-IN", { month: "short", year: "2-digit" });
 
 export default function AnalyticsAndReports({
-  expenses = [], categories = [], balanceAdjustments = [], startingBalance = 0,
+  expenses = [], categories = [], funds = [], balanceAdjustments = [], startingBalance = 0,
   lowBalanceThreshold = 500, darkMode = false, userEmail = "",
 }) {
   const [rangeId, setRangeId] = useState("30d");
   const [categoryId, setCategoryId] = useState("all");
+  const [fundId, setFundId] = useState("all");
   const activeRange = RANGES.find((range) => range.id === rangeId) || RANGES[1];
 
   const filteredExpenses = useMemo(() => {
@@ -29,9 +30,11 @@ export default function AnalyticsAndReports({
     const cutoffKey = cutoff ? localISO(cutoff) : null;
     return expenses.filter((expense) => {
       const date = String(expense.expense_date || "").slice(0, 10);
-      return (!cutoffKey || date >= cutoffKey) && (categoryId === "all" || expense.category_id === categoryId);
+      return (!cutoffKey || date >= cutoffKey) &&
+        (categoryId === "all" || expense.category_id === categoryId) &&
+        (fundId === "all" || (fundId === "unassigned" ? !expense.fund_id : expense.fund_id === fundId));
     });
-  }, [expenses, activeRange.days, categoryId]);
+  }, [expenses, activeRange.days, categoryId, fundId]);
 
   const total = useMemo(() => filteredExpenses.reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0), [filteredExpenses]);
   const dailyAverage = total / Math.max(1, new Set(filteredExpenses.map((expense) => String(expense.expense_date || "").slice(0, 10))).size);
@@ -96,6 +99,7 @@ export default function AnalyticsAndReports({
         <div className="flex flex-wrap gap-2">
           <div className="flex rounded-xl bg-slate-500/10 p-1">{RANGES.map((range) => <button key={range.id} type="button" onClick={() => setRangeId(range.id)} className={`rounded-lg px-3 py-1.5 text-xs font-semibold ${rangeId === range.id ? "bg-emerald-600 text-white" : "opacity-70 hover:opacity-100"}`}>{range.label}</button>)}</div>
           <select aria-label="Filter by category" value={categoryId} onChange={(event) => setCategoryId(event.target.value)} className="rounded-xl border border-slate-500/20 bg-transparent px-3 py-2 text-xs"><option value="all">All categories</option>{categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}</select>
+          <select aria-label="Filter by fund" value={fundId} onChange={(event) => setFundId(event.target.value)} className="rounded-xl border border-slate-500/20 bg-transparent px-3 py-2 text-xs"><option value="all">All funds</option><option value="unassigned">Historical / unassigned</option>{funds.map((fund) => <option key={fund.id} value={fund.id}>{fund.name}</option>)}</select>
         </div>
       </div>
 
@@ -121,6 +125,25 @@ export default function AnalyticsAndReports({
             <div className="relative h-40 w-40 shrink-0 rounded-full" style={{ background: `conic-gradient(${donut})` }}><div className={`absolute inset-5 grid place-content-center rounded-full ${darkMode ? "bg-slate-900" : "bg-white"}`}><span className="text-center text-[10px] opacity-55">TOTAL</span><strong className="max-w-[90px] text-center text-sm tabular-nums">{money(total)}</strong></div></div>
             <div className="w-full space-y-2">{categoryTotals.slice(0, 7).map((item) => <div key={item.id} className="flex items-center justify-between gap-2 text-xs"><span className="flex min-w-0 items-center gap-2"><i className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: item.color }} /><span className="truncate">{item.name}</span></span><span className="shrink-0 font-semibold tabular-nums">{item.pct.toFixed(1)}%</span></div>)}</div>
           </div>}
+        </article>
+      </div>
+
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-2">
+        <article className={card}>
+          <h3 className="font-bold">Spending by fund</h3><p className={muted}>Expenses assigned to each fund in the selected range</p>
+          <div className="mt-3 space-y-2">
+            {funds.map((fund) => {
+              const value = filteredExpenses.filter((expense) => expense.fund_id === fund.id).reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0);
+              return <div key={fund.id} className="flex justify-between gap-3 text-xs"><span>{fund.name}{!fund.is_active ? " (inactive)" : ""}</span><strong className="tabular-nums">{money(value)}</strong></div>;
+            })}
+            <div className="flex justify-between gap-3 border-t border-slate-500/15 pt-2 text-xs"><span>Historical / unassigned</span><strong className="tabular-nums">{money(filteredExpenses.filter((expense) => !expense.fund_id).reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0))}</strong></div>
+          </div>
+        </article>
+        <article className={card}>
+          <h3 className="font-bold">Spending by payment method</h3><p className={muted}>How payments were made · transfers excluded</p>
+          <div className="mt-3 space-y-2">
+            {[...new Set(filteredExpenses.map((expense) => expense.payment_method || "Other"))].sort().map((method) => <div key={method} className="flex justify-between gap-3 text-xs"><span>{method}</span><strong className="tabular-nums">{money(filteredExpenses.filter((expense) => (expense.payment_method || "Other") === method).reduce((sum, expense) => sum + (Number(expense.amount) || 0), 0))}</strong></div>)}
+          </div>
         </article>
       </div>
 
