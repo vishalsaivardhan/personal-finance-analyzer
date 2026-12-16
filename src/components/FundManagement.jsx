@@ -11,6 +11,8 @@ export default function FundManagement({ supabase, userId, funds = [], darkMode 
   const [fundType, setFundType] = useState(initialFundType);
   const [openingBalance, setOpeningBalance] = useState("0");
   const [description, setDescription] = useState("");
+  const [editingFundId, setEditingFundId] = useState("");
+  const [editingFundName, setEditingFundName] = useState("");
   const [fromFund, setFromFund] = useState("");
   const [toFund, setToFund] = useState("");
   const [transferAmount, setTransferAmount] = useState("");
@@ -58,14 +60,66 @@ export default function FundManagement({ supabase, userId, funds = [], darkMode 
     });
   }
 
-  async function setFundActive(fund, isActive) {
-    const action = isActive ? "activate" : "deactivate";
-    if (!window.confirm(`${isActive ? "Activate" : "Deactivate"} “${fund.name}”? Transaction history will be preserved.`)) return;
+  function startFundRename(fund) {
+    setEditingFundId(fund.id);
+    setEditingFundName(fund.name || "");
+    setError("");
+    setMessage("");
+  }
+
+  async function saveFundName(fund) {
+    const cleanName = editingFundName.trim();
+    if (!cleanName) return setError("Fund name cannot be empty.");
+    if (funds.some((item) => item.id !== fund.id && String(item.name).trim().toLowerCase() === cleanName.toLowerCase())) {
+      return setError("A fund with this name already exists.");
+    }
+    await perform(async () => {
+      const { data, error: dbError } = await supabase.from("funds").update({ name: cleanName }).eq("id", fund.id).eq("user_id", userId).select("id, name").maybeSingle();
+      if (dbError) throw dbError;
+      if (!data) throw new Error("The fund name could not be updated. Refresh the page and try again.");
+      setEditingFundId("");
+      setEditingFundName("");
+      setMessage("Fund name updated. All linked records remain connected.");
+    });
+  }
+
+  async function setFundActive(fund, isActive, skipConfirm = false) {
+    if (!skipConfirm && !window.confirm(`${isActive ? "Activate" : "Deactivate"} “${fund.name}”? Transaction history will be preserved.`)) return;
     await perform(async () => {
       const { data, error: dbError } = await supabase.from("funds").update({ is_active: isActive }).eq("id", fund.id).eq("user_id", userId).select("id, is_active").maybeSingle();
       if (dbError) throw dbError;
       if (!data) throw new Error("The fund could not be updated. Refresh the page and try again.");
       setMessage(`${fund.name} ${isActive ? "activated" : "deactivated"}. Its history is preserved.`);
+    });
+  }
+
+  async function deleteFund(fund) {
+    const confirmed = window.confirm(
+      `Permanently delete "${fund.name}"?\n\n` +
+      `This will remove the fund itself, but preserve its linked expenses, transfers, adjustments, and recurring templates.\n\n` +
+      `Historical records will keep the original fund name marked as (Deleted). This cannot be undone.`
+    );
+    if (!confirmed) return;
+
+    await perform(async () => {
+      const { data, error: dbError } = await supabase.rpc(
+        "delete_fund_preserve_history",
+        { p_fund_id: fund.id }
+      );
+      if (dbError) throw dbError;
+
+      if (data === "deleted" || data === "deleted_with_history") {
+        setEditingFundId("");
+        setEditingFundName("");
+        setMessage(
+          data === "deleted_with_history"
+            ? `"${fund.name}" was permanently deleted. All linked historical records were preserved with the original fund name (Deleted).`
+            : `"${fund.name}" was permanently deleted.`
+        );
+        return;
+      }
+      if (data === "not_found") throw new Error("This fund was not found or you do not have permission to delete it.");
+      throw new Error("Unexpected response while deleting the fund. Refresh and try again.");
     });
   }
 
@@ -128,8 +182,22 @@ export default function FundManagement({ supabase, userId, funds = [], darkMode 
           <h3 className="mb-3 font-bold">Your funds</h3>
           {funds.length === 0 ? <p className="text-sm opacity-60">No funds found. Create your first fund below.</p> : <div className="space-y-2">
             {funds.map((fund) => <div key={fund.id} className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-500/15 p-3">
-              <div><p className="font-semibold">{fund.name} {!fund.is_active && <span className="ml-1 text-xs text-amber-500">Inactive</span>}</p><p className="text-xs capitalize opacity-60">{String(fund.fund_type || "other").replaceAll("_", " ")}</p></div>
-              <div className="text-right"><p className="font-bold tabular-nums">{money(fund.current_balance)}</p>{fund.is_active ? <button type="button" disabled={busy} onClick={() => setFundActive(fund, false)} className="mt-1 text-xs font-semibold text-rose-500 hover:underline">Deactivate</button> : <button type="button" disabled={busy} onClick={() => setFundActive(fund, true)} className="mt-1 text-xs font-semibold text-emerald-500 hover:underline">Activate</button>}</div>
+              <div className="min-w-0 flex-1">
+                {editingFundId === fund.id ? <div className="flex flex-wrap gap-2">
+                  <input className={`${field} min-w-[180px] flex-1`} value={editingFundName} onChange={(e) => setEditingFundName(e.target.value)} maxLength={80} aria-label="New fund name" />
+                  <button type="button" disabled={busy} onClick={() => saveFundName(fund)} className="rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-50">Save</button>
+                  <button type="button" disabled={busy} onClick={() => { setEditingFundId(""); setEditingFundName(""); }} className="rounded-lg border border-slate-500/30 px-3 py-2 text-xs font-semibold disabled:opacity-50">Cancel</button>
+                </div> : <p className="font-semibold">{fund.name} {!fund.is_active && <span className="ml-1 text-xs text-amber-500">Inactive</span>}</p>}
+                <p className="text-xs capitalize opacity-60">{String(fund.fund_type || "other").replaceAll("_", " ")}</p>
+              </div>
+              <div className="text-right">
+                <p className="font-bold tabular-nums">{money(fund.current_balance)}</p>
+                <div className="mt-1 flex flex-wrap justify-end gap-3">
+                  {editingFundId !== fund.id && <button type="button" disabled={busy} onClick={() => startFundRename(fund)} className="text-xs font-semibold text-sky-500 hover:underline">Edit name</button>}
+                  {fund.is_active ? <button type="button" disabled={busy} onClick={() => setFundActive(fund, false)} className="text-xs font-semibold text-amber-500 hover:underline">Deactivate</button> : <button type="button" disabled={busy} onClick={() => setFundActive(fund, true)} className="text-xs font-semibold text-emerald-500 hover:underline">Activate</button>}
+                  <button type="button" disabled={busy} onClick={() => deleteFund(fund)} className="text-xs font-semibold text-rose-500 hover:underline">Delete</button>
+                </div>
+              </div>
             </div>)}
           </div>}
         </section>
